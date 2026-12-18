@@ -689,11 +689,25 @@ def _search_via_deezer(params: dict):
         # Deezer는 검색어 일치도 순이라 무명 동명곡이 앞에 오고 유명곡("하루하루" 빅뱅)이 밀림 —
         # 후보를 넉넉히 받아 Deezer 인기 점수(rank) 내림차순으로 다시 정렬한 뒤 limit개만 사용
         fetch = min(max(limit * 3, 25), 50)
-        if artist:  # 곡+아티스트 지정이면 정확 검색 먼저, 비면 일반 검색으로 재시도
+        if artist:
             items = _deezer_get(DEEZER_TRACK_SEARCH_URL, f'artist:"{artist}" track:"{track}"', fetch)
-        if not items:
-            items = _deezer_get(DEEZER_TRACK_SEARCH_URL, f"{artist} {track}".strip(), fetch)
-        items = sorted(items, key=lambda it: it.get("rank") or 0, reverse=True)[:limit]
+            if not items:
+                # Deezer는 아티스트 표기가 달라("Baek Yerin" ↔ "Yerin Baek", 한글 등록) 정확 검색이 자주 비므로
+                # 느슨하게 재검색하되, 엉뚱한 곡("IU eight" → Creed의 "I'm Eighteen")이 잡히지 않게 검증함:
+                # 아티스트 이름이 (어순 무시) 비슷하거나, 곡명이 거의 같을 때만 통과
+                loose = _deezer_get(DEEZER_TRACK_SEARCH_URL, f"{artist} {track}".strip(), fetch)
+                want_artist, want_title = artist.lower(), track.lower()
+                items = [
+                    it for it in loose
+                    if fuzz.token_sort_ratio(((it.get("artist") or {}).get("name") or "").lower(), want_artist) >= 70
+                    or fuzz.token_sort_ratio((it.get("title_short") or it.get("title") or "").lower(), want_title) >= 85
+                ]
+        else:
+            items = _deezer_get(DEEZER_TRACK_SEARCH_URL, track.strip(), fetch)
+        if artist:
+            items = items[:limit]  # 곡+아티스트 지정 검색은 Deezer의 일치도 순서를 그대로(인기순으로 섞으면 엉뚱한 인기곡이 앞섬)
+        else:
+            items = sorted(items, key=lambda it: it.get("rank") or 0, reverse=True)[:limit]
         tracks = [
             {
                 "name": it.get("title_short") or it.get("title") or "",
@@ -4525,11 +4539,18 @@ def _tag_top_tracks(tag: str, limit: int) -> list:
     이미지가 여전히 iTunes 쪽에서 막혀 있으면 개별 요청은 여전히 실패하지만(그 곡은 이미지
     없이 표시), 전체 50곡을 순서대로 기다리지 않아도 되게 함.
     """
-    data = lastfm_get({
-        "method": "tag.getTopTracks",
-        "tag": tag,
-        "limit": limit,
-    })
+    # (2026-12-18) Last.fm이 태그 조회도 Pro 구독을 요구해(403) 이 호출이 막힘 — 예외가 그대로 올라가면
+    # 무드 추천/감성일기가 곡 하나 없이 통째로 실패하므로, 빈 목록을 돌려줘서 호출부가 직접 고른
+    # 큐레이션 목록(Deezer 검색으로 매칭)만으로 이어가게 함.
+    try:
+        data = lastfm_get({
+            "method": "tag.getTopTracks",
+            "tag": tag,
+            "limit": limit,
+        })
+    except HTTPException as e:
+        print(f"[tag-top-tracks] Last.fm 태그 조회 실패({e.status_code}) tag={tag!r} — 큐레이션 목록으로 대체")
+        return []
     track_list = data.get("tracks", {}).get("track", [])
     built = [
         {
@@ -4810,7 +4831,7 @@ CURATED_TRACK_MATCH_THRESHOLD = 40
 def _resolve_single_curated_track(pair: tuple[str, str]) -> Optional[dict]:
     """_resolve_curated_tracks가 스레드풀로 병렬 호출하는 단일 (아티스트, 곡명) 처리 단위."""
     artist, track_name = pair
-    cache_key = f"curated-track:v3:{artist.lower()}:{track_name.lower()}"
+    cache_key = f"curated-track:v6:{artist.lower()}:{track_name.lower()}"  # v5: 느슨한 재검색으로 잘못 매칭된 캐시 제거
     cached_track = get_cached(cache_key)
     if cached_track is not None:
         return cached_track
@@ -5157,7 +5178,8 @@ def discover_by_mood(tag: str, x_session_id: Optional[str] = Header(default=None
     # 버전 때 잘못 매칭된 채로 캐싱된 풀(curated-track:v1 캐시 기반)이 안 섞이도록 재버전업.
     # v9: "sad"에서 Gee/Supernova 같은 무관 k-pop이 섞이는 버그 발견 후 전체 무드 감사 — sad/love/
     # study/chill/party 큐레이션 목록을 실제 Last.fm 매칭 검증 거쳐 재구성(아래 딕셔너리 주석 참고).
-    cache_key = f"discover-by-mood:v13:{tag.lower().strip()}"
+    # v14(2026-12-18): Last.fm 태그 조회 실패 시 큐레이션만으로 채우도록 바뀜 — 예전 풀이 안 섞이게 버전업
+    cache_key = f"discover-by-mood:v17:{tag.lower().strip()}"
     pool = get_cached(cache_key)
 
     if pool is None:
@@ -5214,7 +5236,9 @@ def discover_by_mood(tag: str, x_session_id: Optional[str] = Header(default=None
             "domesticPool": domestic[:DOMESTIC_POOL_SIZE],
             "internationalPool": international[:POOL_SIZE],
         }
-        set_cached(cache_key, pool)
+        # 풀이 완전히 비었으면(외부 검색 장애 등) 캐시하지 않음 — 빈 결과가 TTL 동안 그대로 나가는 걸 방지
+        if pool["domesticPool"] or pool["internationalPool"]:
+            set_cached(cache_key, pool)
 
     domestic_pool = pool["domesticPool"]
     international_pool = pool["internationalPool"]

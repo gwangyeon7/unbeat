@@ -1210,21 +1210,65 @@ def search_suggest(q: str):
     if cached is not None:
         return {**cached, "cached": True}
 
-    track_data = lastfm_get({"method": "track.search", "track": trimmed, "limit": 8})
-    track_matches = track_data.get("results", {}).get("trackmatches", {}).get("track", [])
-    tracks = [
-        {"name": item["name"], "artist": _clean_artist_name(item.get("artist", ""))}
-        for item in track_matches
-        if not _is_junk_track_match(item)
-    ][:6]
+    # (2026-12-18) 외부 검색(Deezer)은 곡이 로마자 제목("Haru Haru")으로만 등록된 경우 한글 접두어로 못 찾음 —
+    # 별칭표(한글 제목/아티스트 별칭 포함)에서 먼저 후보를 뽑아 맨 앞에 두고, 외부 검색 결과를 뒤에 붙임.
+    catalog_tracks = _catalog_suggest_tracks(trimmed, limit=4)
 
-    artist_data = lastfm_get({"method": "artist.search", "artist": trimmed, "limit": 5})
-    artist_matches = artist_data.get("results", {}).get("artistmatches", {}).get("artist", [])
-    artists = [item["name"] for item in artist_matches if not _is_junk_artist_match(item)][:4]
+    external_ok = True
+    tracks, artists = [], []
+    try:
+        track_data = lastfm_get({"method": "track.search", "track": trimmed, "limit": 8})
+        track_matches = track_data.get("results", {}).get("trackmatches", {}).get("track", [])
+        tracks = [
+            {"name": item["name"], "artist": _clean_artist_name(item.get("artist", ""))}
+            for item in track_matches
+            if not _is_junk_track_match(item)
+        ]
+
+        artist_data = lastfm_get({"method": "artist.search", "artist": trimmed, "limit": 5})
+        artist_matches = artist_data.get("results", {}).get("artistmatches", {}).get("artist", [])
+        artists = [item["name"] for item in artist_matches if not _is_junk_artist_match(item)][:4]
+    except HTTPException:
+        # 외부 검색이 실패해도 별칭표 후보는 보여줌(실패 결과는 캐시하지 않음)
+        external_ok = False
+
+    seen = {(normalize_key(t["name"]), normalize_key(t["artist"])) for t in catalog_tracks}
+    merged = list(catalog_tracks)
+    for t in tracks:
+        key = (normalize_key(t["name"]), normalize_key(t["artist"]))
+        if key not in seen:
+            seen.add(key)
+            merged.append(t)
+    tracks = merged[:6]
 
     result = {"tracks": tracks, "artists": artists}
-    set_cached(cache_key, result, ttl=60 * 60 * 6)
+    if external_ok:
+        set_cached(cache_key, result, ttl=60 * 60 * 6)
     return {**result, "cached": False}
+
+
+def normalize_key(s: str) -> str:
+    return ALIAS_CATALOG_NORMALIZE(s or "")
+
+
+def _catalog_suggest_tracks(q: str, limit: int = 4) -> list:
+    """별칭표 곡 중 제목(한글/영문) 또는 '아티스트 + 제목'이 검색어로 시작하는 곡을 청취자 수 순으로 반환."""
+    key = normalize_key(q)
+    if len(key) < 2:
+        return []
+    scored = []
+    for t in ALIAS_CATALOG.tracks.values():
+        artist = ALIAS_CATALOG.display_name(t["artist_id"])
+        titles = [x for x in (t.get("ko_title"), t.get("title")) if x]
+        names = titles + [f"{artist} {x}" for x in titles]
+        if any(normalize_key(n).startswith(key) for n in names):
+            try:
+                listeners = int(t.get("listeners") or 0)
+            except (TypeError, ValueError):
+                listeners = 0
+            scored.append((listeners, {"name": t.get("ko_title") or t["title"], "artist": artist}))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item for _, item in scored[:limit]]
 
 
 def _search_exact_pick(q: str, artist: str, x_session_id: Optional[str]):

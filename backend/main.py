@@ -646,6 +646,80 @@ def _apply_korean_titles(tracks: list, assume_domestic: bool = False, deadline: 
     return results
 
 
+# (2026-12-18) Last.fm이 API 키 소유자에게 Pro 구독을 요구하기 시작해(error 33, HTTP 403) 검색 계열이
+# 전부 실패함 — track.search / artist.search만 Deezer 검색 API(키 불필요)로 대체하고, 호출부가 기대하는
+# Last.fm 응답 모양(results.trackmatches.track / results.artistmatches.artist)으로 바꿔서 돌려줌.
+# 그래서 /search, /search-suggest, 자동완성 후보 선택, AI 추측 검증 등 기존 호출부는 수정 없이 동작함.
+# 환경변수 SEARCH_VIA_DEEZER=0이면 예전처럼 Last.fm을 직접 호출(Pro 복구 시 롤백용).
+SEARCH_VIA_DEEZER = os.getenv("SEARCH_VIA_DEEZER", "1") != "0"
+DEEZER_ARTIST_SEARCH_URL = "https://api.deezer.com/search/artist"
+DEEZER_EMPTY_PICTURE_HASH = "d41d8cd98f00b204e9800998ecf8427e"  # 이미지 없을 때 Deezer가 주는 빈 이미지 해시
+
+
+def _deezer_get(url: str, q: str, limit: int) -> list:
+    try:
+        res = requests.get(url, params={"q": q, "limit": limit}, timeout=5)
+    except requests.exceptions.RequestException as e:
+        print(f"[deezer-search] 요청 타임아웃/연결 실패 q={q!r}: {e}")
+        raise HTTPException(status_code=504, detail="Deezer API 응답 지연")
+    if res.status_code != 200:
+        print(f"[deezer-search] 요청 실패 ({res.status_code}) q={q!r}: {res.text[:200]}")
+        raise HTTPException(status_code=res.status_code, detail="Deezer API 요청 실패")
+    res.encoding = "utf-8"
+    data = res.json()
+    if data.get("error"):  # Deezer는 한도 초과 등도 200 + error로 내려줌
+        print(f"[deezer-search] API 오류 q={q!r}: {data['error']}")
+        raise HTTPException(status_code=503, detail="Deezer API 오류")
+    return data.get("data") or []
+
+
+def _deezer_image_list(url: Optional[str]) -> list:
+    if not url or DEEZER_EMPTY_PICTURE_HASH in url:
+        return []
+    return [{"#text": url, "size": "extralarge"}]
+
+
+def _search_via_deezer(params: dict):
+    method = params["method"]
+    limit = int(params.get("limit", 10))
+    if method == "track.search":
+        track = params.get("track", "")
+        artist = (params.get("artist") or "").strip()
+        items = []
+        # Deezer는 검색어 일치도 순이라 무명 동명곡이 앞에 오고 유명곡("하루하루" 빅뱅)이 밀림 —
+        # 후보를 넉넉히 받아 Deezer 인기 점수(rank) 내림차순으로 다시 정렬한 뒤 limit개만 사용
+        fetch = min(max(limit * 3, 25), 50)
+        if artist:  # 곡+아티스트 지정이면 정확 검색 먼저, 비면 일반 검색으로 재시도
+            items = _deezer_get(DEEZER_TRACK_SEARCH_URL, f'artist:"{artist}" track:"{track}"', fetch)
+        if not items:
+            items = _deezer_get(DEEZER_TRACK_SEARCH_URL, f"{artist} {track}".strip(), fetch)
+        items = sorted(items, key=lambda it: it.get("rank") or 0, reverse=True)[:limit]
+        tracks = [
+            {
+                "name": it.get("title_short") or it.get("title") or "",
+                "artist": (it.get("artist") or {}).get("name", ""),
+                "listeners": str(it.get("rank") or 0),  # Deezer 인기 점수(청취자 수 대신 정렬용)
+                "url": it.get("link"),
+                "image": _deezer_image_list((it.get("album") or {}).get("cover_xl")),
+            }
+            for it in items
+            if it.get("title")
+        ]
+        return {"results": {"trackmatches": {"track": tracks}}}
+    artists = [
+        {
+            "name": it.get("name", ""),
+            "mbid": "",
+            "listeners": str(it.get("nb_fan") or 0),
+            "url": it.get("link"),
+            "image": _deezer_image_list(it.get("picture_xl")),
+        }
+        for it in _deezer_get(DEEZER_ARTIST_SEARCH_URL, params.get("artist", ""), limit)
+        if it.get("name")
+    ]
+    return {"results": {"artistmatches": {"artist": artists}}}
+
+
 def lastfm_get(params: dict):
     """Last.fm API 공통 호출 헬퍼. OAuth 없이 api_key만 있으면 read 메서드 사용 가능.
 
@@ -657,6 +731,8 @@ def lastfm_get(params: dict):
     타임아웃/연결 실패를 기존 "Last.fm API 요청 실패"와 같은 HTTPException으로 변환해서, 이미
     HTTPException만 잡고 있던 호출부(예: _resolve_single_curated_track)들이 그대로 정상 동작하게 함.
     """
+    if SEARCH_VIA_DEEZER and params.get("method") in ("track.search", "artist.search"):
+        return _search_via_deezer(params)
     # (2026-11-18) 로그에 요청 파라미터를 찍을 때 api_key가 평문으로 같이 출력되던 문제 — 로그용 사본에선 키를 뺌
     log_params = {**params, "format": "json"}
     params = {

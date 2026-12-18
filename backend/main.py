@@ -1205,7 +1205,8 @@ def search_suggest(q: str):
 
     # 후보 목록은 최신성보다 응답 속도가 중요하고, 같은 접두어를 여러 사용자가 반복 입력할
     # 가능성이 높아서(예: "아이" -> "아이유") /search(1시간)보다 훨씬 긴 TTL을 씀.
-    cache_key = f"search-suggest:v1:{trimmed.lower()}"
+    # v2(2026-12-18): Deezer 전환 + 별칭표 후보 합치기 — 예전(Last.fm 실패/Deezer 단독) 캐시 결과를 쓰지 않게 버전 올림
+    cache_key = f"search-suggest:v2:{trimmed.lower()}"
     cached = get_cached(cache_key)
     if cached is not None:
         return {**cached, "cached": True}

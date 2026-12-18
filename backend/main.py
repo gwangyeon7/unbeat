@@ -1206,7 +1206,7 @@ def search_suggest(q: str):
     # 후보 목록은 최신성보다 응답 속도가 중요하고, 같은 접두어를 여러 사용자가 반복 입력할
     # 가능성이 높아서(예: "아이" -> "아이유") /search(1시간)보다 훨씬 긴 TTL을 씀.
     # v2(2026-12-18): Deezer 전환 + 별칭표 후보 합치기 — 예전(Last.fm 실패/Deezer 단독) 캐시 결과를 쓰지 않게 버전 올림
-    cache_key = f"search-suggest:v2:{trimmed.lower()}"
+    cache_key = f"search-suggest:v3:{trimmed.lower()}"
     cached = get_cached(cache_key)
     if cached is not None:
         return {**cached, "cached": True}
@@ -1233,10 +1233,15 @@ def search_suggest(q: str):
         # 외부 검색이 실패해도 별칭표 후보는 보여줌(실패 결과는 캐시하지 않음)
         external_ok = False
 
+    # Deezer는 퍼지 매칭이라 검색어와 글자가 안 겹치는 결과("하루하" → 아티스트 "하루틈"의 다른 곡)도 줌 —
+    # 자동완성은 입력한 글자가 제목/아티스트에 실제로 들어 있는 것만 남김(공백·대소문자·기호는 무시)
+    qkey = normalize_key(trimmed)
     seen = {(normalize_key(t["name"]), normalize_key(t["artist"])) for t in catalog_tracks}
     merged = list(catalog_tracks)
     for t in tracks:
         key = (normalize_key(t["name"]), normalize_key(t["artist"]))
+        if qkey not in key[0] and qkey not in key[1] and qkey not in (key[1] + key[0]):
+            continue  # 제목 / 아티스트 / "아티스트 제목" 어디에도 입력 글자가 없으면 제외
         if key not in seen:
             seen.add(key)
             merged.append(t)
